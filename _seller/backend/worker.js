@@ -5,11 +5,13 @@
  *   GAS_WEBAPP_URL   = Apps Script /exec
  *   ALLOWED_ORIGIN   = https://clientdomain.com
  *   FORWARD_TO       = optional Gmail (verified destination)
- *   UNLOCK_PASSWORD  = bootstrap unlock (e.g. grashiex123)
- *   OWNER_PIN        = bootstrap owner PIN (e.g. grashiex-owner)
+ *   UNLOCK_PASSWORD  = public unlock (same on every location)
+ *   OWNER_PIN        = private PIN. Never put this in the website.
  *
- * Optional KV binding name: AUTH_KV (best persistence)
- * Without KV, auth hashes use Cache API (still fast).
+ * Optional KV binding name: AUTH_KV (best persistence).
+ * Without KV, the worker also stores the password in Apps Script so a
+ * cache miss in another location cannot reset it.
+ * The website's bootstrap / ownerBootstrap fields are ignored.
  */
 
 const AUTH_CACHE = "https://webmail-auth.internal";
@@ -82,7 +84,7 @@ export default {
               ok: true,
               worker: true,
               auth: "worker-fast",
-              codeVersion: "worker-auth-v1",
+              codeVersion: "worker-auth-v6",
             },
             200,
             cors
@@ -230,41 +232,52 @@ async function bumpEpoch_(env) {
   return v;
 }
 
+async function gasCall_(env, payload) {
+  const gasUrl = env.GAS_WEBAPP_URL;
+  if (!gasUrl) return null;
+  try {
+    const res = await fetch(gasUrl, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000),
+    });
+    return await res.json();
+  } catch (_) {
+    return null;
+  }
+}
+
 async function authUnlock_(env, p) {
   const password = String(p.password || "");
   if (!password) return { ok: false, error: "Missing password" };
 
-  const bootstrap = String(
-    p.bootstrap || env.UNLOCK_PASSWORD || ""
-  ).trim();
-
-  let hash = await storageGet_(env, "unlock_hash");
-  if (!hash) {
-    if (!bootstrap || password !== bootstrap) {
-      return { ok: false, error: "Invalid password" };
-    }
-    hash = await sha256Hex_(password);
-    await storagePut_(env, "unlock_hash", hash);
-    const epoch = await bumpEpoch_(env);
-    return { ok: true, auth: "worker", initialized: true, sessionEpoch: epoch };
-  }
-
+  // Client `bootstrap` is ignored. A matching pair used to reset the
+  // public password whenever this location's cache was empty.
+  const hash = await storageGet_(env, "unlock_hash");
   const tryHash = await sha256Hex_(password);
-  if (tryHash !== hash) {
-    // Allow env password if storage drifted / cold cache
-    if (env.UNLOCK_PASSWORD && password === String(env.UNLOCK_PASSWORD)) {
-      await storagePut_(env, "unlock_hash", await sha256Hex_(password));
-      const epoch = await getEpoch_(env);
-      return { ok: true, auth: "worker", sessionEpoch: epoch };
-    }
-    return { ok: false, error: "Invalid password" };
+  if (hash && tryHash === hash) {
+    return { ok: true, auth: "worker", sessionEpoch: await getEpoch_(env) };
   }
 
-  return {
-    ok: true,
-    auth: "worker",
-    sessionEpoch: await getEpoch_(env),
-  };
+  const envPass = String(env.UNLOCK_PASSWORD || "");
+  if (envPass && password === envPass) {
+    await storagePut_(env, "unlock_hash", tryHash);
+    const epoch = hash ? await getEpoch_(env) : await bumpEpoch_(env);
+    return { ok: true, auth: "worker", sessionEpoch: epoch };
+  }
+
+  const gas = await gasCall_(env, { action: "auth", password });
+  if (gas && gas.ok) {
+    await storagePut_(env, "unlock_hash", tryHash);
+    return {
+      ok: true,
+      auth: "worker",
+      sessionEpoch: String(gas.sessionEpoch || (await getEpoch_(env))),
+    };
+  }
+
+  return { ok: false, error: "Invalid password" };
 }
 
 async function setUnlockPassword_(env, p) {
@@ -274,27 +287,31 @@ async function setUnlockPassword_(env, p) {
   }
 
   const pin = String(p.ownerPin || "");
-  const pinBootstrap = String(p.ownerBootstrap || env.OWNER_PIN || "").trim();
+  const envPin = String(env.OWNER_PIN || "").trim();
   if (!pin) return { ok: false, error: "Owner PIN required" };
 
-  let ownerHash = await storageGet_(env, "owner_hash");
-  if (!ownerHash) {
-    if (!pinBootstrap || pin !== pinBootstrap) {
-      return { ok: false, error: "Owner PIN incorrect" };
-    }
-    ownerHash = await sha256Hex_(pin);
-    await storagePut_(env, "owner_hash", ownerHash);
-  } else if ((await sha256Hex_(pin)) !== ownerHash) {
-    if (!(env.OWNER_PIN && pin === String(env.OWNER_PIN))) {
-      return { ok: false, error: "Owner PIN incorrect" };
-    }
-    await storagePut_(env, "owner_hash", await sha256Hex_(pin));
-  }
+  // Client `ownerBootstrap` is ignored. When the saved PIN was missing,
+  // any PIN matched itself and could replace the public password.
+  const ownerHash = await storageGet_(env, "owner_hash");
+  const pinHash = await sha256Hex_(pin);
+  const pinOk = ownerHash
+    ? pinHash === ownerHash || (envPin && pin === envPin)
+    : Boolean(envPin) && pin === envPin;
+  if (!pinOk) return { ok: false, error: "Owner PIN incorrect" };
 
+  if (pinHash !== ownerHash) {
+    await storagePut_(env, "owner_hash", pinHash);
+  }
   await storagePut_(env, "unlock_hash", await sha256Hex_(next));
-  // Keep env fallback in sync mentally — also store plain for recovery note
   await storagePut_(env, "unlock_hint_updated", new Date().toISOString());
   const epoch = await bumpEpoch_(env);
+
+  await gasCall_(env, {
+    action: "setPassword",
+    ownerPin: pin,
+    ownerBootstrap: envPin,
+    newPassword: next,
+  });
 
   return { ok: true, auth: "worker", sessionEpoch: epoch };
 }
