@@ -250,16 +250,150 @@ window.Extractors = (() => {
     return scored.slice(0, 1);
   }
 
-  function analyze(email) {
-    const links = extractLinks(
-      [email.bodyHtml || "", email.bodyText || "", email.body || ""].join("\n")
+  function looksQuotedPrintable(s) {
+    if (/=\r?\n/.test(s)) return true;
+    if ((s.match(/=3D/gi) || []).length >= 2) return true;
+    if ((s.match(/=20/gi) || []).length >= 4) return true;
+    return (s.match(/=[0-9A-Fa-f]{2}/g) || []).length >= 8;
+  }
+
+  /** Quoted-printable → Unicode. Soft breaks must be removed before HTML parse. */
+  function decodeQuotedPrintableRaw(input) {
+    const unfolded = String(input || "")
+      .replace(/=\r\n/g, "")
+      .replace(/=\n/g, "")
+      .replace(/=\r/g, "");
+    const bytes = [];
+    for (let i = 0; i < unfolded.length; ) {
+      if (
+        unfolded[i] === "=" &&
+        /^[0-9A-Fa-f]{2}$/.test(unfolded.slice(i + 1, i + 3))
+      ) {
+        bytes.push(parseInt(unfolded.slice(i + 1, i + 3), 16));
+        i += 3;
+        continue;
+      }
+      const code = unfolded.charCodeAt(i);
+      if (code < 128) bytes.push(code);
+      else {
+        const utf8 = new TextEncoder().encode(unfolded[i]);
+        for (let b = 0; b < utf8.length; b++) bytes.push(utf8[b]);
+      }
+      i += 1;
+    }
+    try {
+      return new TextDecoder("utf-8").decode(Uint8Array.from(bytes));
+    } catch {
+      return unfolded;
+    }
+  }
+
+  function decodeQuotedPrintable(input) {
+    let out = String(input || "");
+    if (!out) return "";
+    const head = out.trimStart();
+    if (
+      /^(?:From |Return-Path:|Received:|MIME-Version:|Content-Type:|Content-Transfer-Encoding:)/i.test(
+        head
+      ) &&
+      /\r?\n\r?\n/.test(out)
+    ) {
+      const fromMime = htmlFromMime(out) || textFromMime(out);
+      if (fromMime) out = fromMime;
+    }
+    for (let pass = 0; pass < 2; pass++) {
+      if (!looksQuotedPrintable(out)) break;
+      const next = decodeQuotedPrintableRaw(out);
+      if (next === out) break;
+      out = next;
+    }
+    return out;
+  }
+
+  function headerValue(headers, name) {
+    const re = new RegExp(
+      "^" + name + ":\\s*([\\s\\S]*?)(?=\\r?\\n\\S|$)",
+      "im"
     );
+    const m = String(headers || "").match(re);
+    if (!m) return "";
+    return m[1].replace(/\r?\n[ \t]+/g, " ").trim();
+  }
+
+  function splitHeadersBody(raw) {
+    const m = String(raw || "").match(/^([\s\S]*?)\r?\n\r?\n([\s\S]*)$/);
+    if (!m) return { headers: "", body: String(raw || "") };
+    return { headers: m[1], body: m[2] };
+  }
+
+  function decodeTransfer(body, encoding) {
+    const enc = String(encoding || "").toLowerCase();
+    if (enc.includes("base64")) {
+      try {
+        const clean = String(body || "").replace(/\s+/g, "");
+        const bin = atob(clean);
+        const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+        return new TextDecoder("utf-8").decode(bytes);
+      } catch {
+        return String(body || "");
+      }
+    }
+    if (enc.includes("quoted-printable") || looksQuotedPrintable(body)) {
+      return decodeQuotedPrintableRaw(body);
+    }
+    return String(body || "");
+  }
+
+  function collectMime(raw, out) {
+    const { headers, body } = splitHeadersBody(raw);
+    const type = headerValue(headers, "Content-Type");
+    const encoding = headerValue(headers, "Content-Transfer-Encoding");
+    const boundaryMatch = type.match(/boundary\s*=\s*"?([^";]+)"?/i);
+    if (boundaryMatch) {
+      const boundary = boundaryMatch[1].trim();
+      const escaped = boundary.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const parts = body.split(new RegExp("--" + escaped));
+      parts.forEach((part) => {
+        const chunk = part.replace(/^\r?\n/, "").replace(/\r?\n?--\s*$/, "");
+        if (!chunk.trim() || chunk.trim() === "--") return;
+        collectMime(chunk, out);
+      });
+      return;
+    }
+    const decoded = decodeTransfer(body, encoding);
+    if (/text\/html/i.test(type) && !out.html) out.html = decoded.trim();
+    else if (/text\/plain/i.test(type) && !out.text) out.text = decoded.trim();
+  }
+
+  function htmlFromMime(raw) {
+    const out = {};
+    collectMime(raw, out);
+    return out.html || "";
+  }
+
+  function textFromMime(raw) {
+    const out = {};
+    collectMime(raw, out);
+    return out.text || "";
+  }
+
+  function analyze(email) {
+    const bodyHtml = decodeQuotedPrintable(email.bodyHtml || "");
+    const bodyText = decodeQuotedPrintable(email.bodyText || email.body || "");
+    const decoded = { ...email, bodyHtml, bodyText };
+    const links = extractLinks([bodyHtml, bodyText].join("\n"));
     return {
-      codes: extractCodes(email),
+      codes: extractCodes(decoded),
       links: links.map((l) => l.url),
       linkItems: links,
     };
   }
 
-  return { extractCodes, extractLinks, analyze, linkLabel };
+  return {
+    extractCodes,
+    extractLinks,
+    analyze,
+    linkLabel,
+    decodeQuotedPrintable,
+  };
 })();

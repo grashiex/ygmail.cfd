@@ -230,71 +230,107 @@ async function bumpEpoch_(env) {
   return v;
 }
 
+async function gasPost_(env, payload) {
+  const gasUrl = env.GAS_WEBAPP_URL;
+  if (!gasUrl) return null;
+  try {
+    const res = await fetch(gasUrl, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15000),
+    });
+    return await res.json();
+  } catch (err) {
+    console.log("GAS auth sync failed:", String(err));
+    return null;
+  }
+}
+
 async function authUnlock_(env, p) {
-  const password = String(p.password || "");
+  const typed = String(p.password || "");
+  const password = typed.trim();
+  const envPassword = String(env.UNLOCK_PASSWORD || "").trim();
+  const bootstrap = String(p.bootstrap || "").trim();
   if (!password) return { ok: false, error: "Missing password" };
 
-  const bootstrap = String(
-    p.bootstrap || env.UNLOCK_PASSWORD || ""
-  ).trim();
+  const stored = String((await storageGet_(env, "unlock_hash")) || "").trim();
+  const typedHash = await sha256Hex_(password);
+  const rawHash = typed === password ? typedHash : await sha256Hex_(typed);
 
-  let hash = await storageGet_(env, "unlock_hash");
-  if (!hash) {
-    if (!bootstrap || password !== bootstrap) {
-      return { ok: false, error: "Invalid password" };
-    }
-    hash = await sha256Hex_(password);
-    await storagePut_(env, "unlock_hash", hash);
+  if (stored && (typedHash === stored || rawHash === stored)) {
+    return { ok: true, auth: "worker", sessionEpoch: await getEpoch_(env) };
+  }
+
+  // Worker variable is the recovery password. Trim so a pasted newline still matches.
+  if (envPassword && (password === envPassword || typed.trim() === envPassword)) {
+    await storagePut_(env, "unlock_hash", typedHash);
+    const epoch = stored ? await getEpoch_(env) : await bumpEpoch_(env);
+    return { ok: true, auth: "worker", sessionEpoch: epoch };
+  }
+
+  if (!stored && bootstrap && password === bootstrap) {
+    await storagePut_(env, "unlock_hash", typedHash);
     const epoch = await bumpEpoch_(env);
     return { ok: true, auth: "worker", initialized: true, sessionEpoch: epoch };
   }
 
-  const tryHash = await sha256Hex_(password);
-  if (tryHash !== hash) {
-    // Allow env password if storage drifted / cold cache
-    if (env.UNLOCK_PASSWORD && password === String(env.UNLOCK_PASSWORD)) {
-      await storagePut_(env, "unlock_hash", await sha256Hex_(password));
-      const epoch = await getEpoch_(env);
-      return { ok: true, auth: "worker", sessionEpoch: epoch };
+  // Cache API is per-location. A password saved in Apps Script still counts.
+  const gas = await gasPost_(env, {
+    action: "auth",
+    password,
+    bootstrap: bootstrap || envPassword,
+  });
+  if (gas && gas.ok) {
+    await storagePut_(env, "unlock_hash", typedHash);
+    if (gas.sessionEpoch != null) {
+      await storagePut_(env, "session_epoch", String(gas.sessionEpoch));
     }
-    return { ok: false, error: "Invalid password" };
+    return {
+      ok: true,
+      auth: "worker",
+      sessionEpoch: gas.sessionEpoch || (await getEpoch_(env)),
+    };
   }
 
-  return {
-    ok: true,
-    auth: "worker",
-    sessionEpoch: await getEpoch_(env),
-  };
+  return { ok: false, error: "Invalid password" };
+}
+
+async function ownerPinOk_(env, p) {
+  const pin = String(p.ownerPin || "").trim();
+  const fromConfig = String(p.ownerBootstrap || "").trim();
+  const fromEnv = String(env.OWNER_PIN || "").trim();
+  if (!pin) return { ok: false, error: "Owner PIN required" };
+
+  if ((fromEnv && pin === fromEnv) || (fromConfig && pin === fromConfig)) {
+    await storagePut_(env, "owner_hash", await sha256Hex_(pin));
+    return { ok: true };
+  }
+
+  const ownerHash = String((await storageGet_(env, "owner_hash")) || "").trim();
+  if (ownerHash && (await sha256Hex_(pin)) === ownerHash) return { ok: true };
+  return { ok: false, error: "Owner PIN incorrect" };
 }
 
 async function setUnlockPassword_(env, p) {
-  const next = String(p.newPassword || "");
+  const next = String(p.newPassword || "").trim();
   if (next.length < 4) {
     return { ok: false, error: "Password must be at least 4 characters" };
   }
 
-  const pin = String(p.ownerPin || "");
-  const pinBootstrap = String(p.ownerBootstrap || env.OWNER_PIN || "").trim();
-  if (!pin) return { ok: false, error: "Owner PIN required" };
-
-  let ownerHash = await storageGet_(env, "owner_hash");
-  if (!ownerHash) {
-    if (!pinBootstrap || pin !== pinBootstrap) {
-      return { ok: false, error: "Owner PIN incorrect" };
-    }
-    ownerHash = await sha256Hex_(pin);
-    await storagePut_(env, "owner_hash", ownerHash);
-  } else if ((await sha256Hex_(pin)) !== ownerHash) {
-    if (!(env.OWNER_PIN && pin === String(env.OWNER_PIN))) {
-      return { ok: false, error: "Owner PIN incorrect" };
-    }
-    await storagePut_(env, "owner_hash", await sha256Hex_(pin));
-  }
+  const pinCheck = await ownerPinOk_(env, p);
+  if (!pinCheck.ok) return pinCheck;
 
   await storagePut_(env, "unlock_hash", await sha256Hex_(next));
-  // Keep env fallback in sync mentally — also store plain for recovery note
   await storagePut_(env, "unlock_hint_updated", new Date().toISOString());
   const epoch = await bumpEpoch_(env);
+
+  await gasPost_(env, {
+    action: "setPassword",
+    ownerPin: String(p.ownerPin || "").trim(),
+    ownerBootstrap: String(p.ownerBootstrap || env.OWNER_PIN || "").trim(),
+    newPassword: next,
+  });
 
   return { ok: true, auth: "worker", sessionEpoch: epoch };
 }
@@ -333,36 +369,34 @@ function json_(obj, status, cors) {
   });
 }
 
-function extractText_(raw) {
-  const textPart = raw.match(
-    /Content-Type:\s*text\/plain[\s\S]*?\r?\n\r?\n([\s\S]*?)(?=\r?\n--)/i
-  );
-  if (textPart) return decodeQuoted_(textPart[1]).trim();
-  const split = raw.split(/\r?\n\r?\n/);
-  return (split.slice(1).join("\n") || "").slice(0, 50000);
-}
-
-function extractHtml_(raw) {
-  const htmlPart = raw.match(
-    /Content-Type:\s*text\/html[\s\S]*?\r?\n\r?\n([\s\S]*?)(?=\r?\n--)/i
-  );
-  if (htmlPart) return decodeQuoted_(htmlPart[1]).trim();
-  return "";
+function looksQuotedPrintable_(s) {
+  const text = String(s || "");
+  if (/=\r?\n/.test(text)) return true;
+  if ((text.match(/=3D/gi) || []).length >= 2) return true;
+  if ((text.match(/=20/gi) || []).length >= 4) return true;
+  return (text.match(/=[0-9A-Fa-f]{2}/g) || []).length >= 8;
 }
 
 function decodeQuoted_(s) {
-  const unfolded = String(s || "").replace(/=\r?\n/g, "");
+  const unfolded = String(s || "")
+    .replace(/=\r\n/g, "")
+    .replace(/=\n/g, "")
+    .replace(/=\r/g, "");
   const bytes = [];
   for (let i = 0; i < unfolded.length; ) {
     if (
       unfolded[i] === "=" &&
-      i + 2 < unfolded.length &&
       /^[0-9A-Fa-f]{2}$/.test(unfolded.slice(i + 1, i + 3))
     ) {
       bytes.push(parseInt(unfolded.slice(i + 1, i + 3), 16));
       i += 3;
     } else {
-      bytes.push(unfolded.charCodeAt(i) & 0xff);
+      const code = unfolded.charCodeAt(i);
+      if (code < 128) bytes.push(code);
+      else {
+        const utf8 = new TextEncoder().encode(unfolded[i]);
+        for (let b = 0; b < utf8.length; b++) bytes.push(utf8[b]);
+      }
       i += 1;
     }
   }
@@ -371,4 +405,80 @@ function decodeQuoted_(s) {
   } catch {
     return unfolded;
   }
+}
+
+function decodeBase64_(s) {
+  const clean = String(s || "").replace(/\s+/g, "");
+  if (!clean) return "";
+  const bin = atob(clean);
+  const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  return new TextDecoder("utf-8").decode(bytes);
+}
+
+function headerValue_(headers, name) {
+  const re = new RegExp("^" + name + ":\\s*([\\s\\S]*?)(?=\\r?\\n\\S|$)", "im");
+  const m = String(headers || "").match(re);
+  if (!m) return "";
+  return m[1].replace(/\r?\n[ \t]+/g, " ").trim();
+}
+
+function splitHeadersBody_(raw) {
+  const m = String(raw || "").match(/^([\s\S]*?)\r?\n\r?\n([\s\S]*)$/);
+  if (!m) return { headers: "", body: String(raw || "") };
+  return { headers: m[1], body: m[2] };
+}
+
+function decodeTransfer_(body, encoding) {
+  const enc = String(encoding || "").toLowerCase();
+  if (enc.includes("base64")) {
+    try {
+      return decodeBase64_(body);
+    } catch {
+      return String(body || "");
+    }
+  }
+  if (enc.includes("quoted-printable") || looksQuotedPrintable_(body)) {
+    return decodeQuoted_(body);
+  }
+  return String(body || "");
+}
+
+function collectMime_(raw, out) {
+  const { headers, body } = splitHeadersBody_(raw);
+  const type = headerValue_(headers, "Content-Type");
+  const encoding = headerValue_(headers, "Content-Transfer-Encoding");
+  const boundaryMatch = type.match(/boundary\s*=\s*"?([^";]+)"?/i);
+  if (boundaryMatch) {
+    const boundary = boundaryMatch[1].trim();
+    const escaped = boundary.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const parts = body.split(new RegExp("--" + escaped));
+    for (const part of parts) {
+      const chunk = part.replace(/^\r?\n/, "").replace(/\r?\n?--\s*$/, "");
+      if (!chunk.trim() || chunk.trim() === "--") continue;
+      collectMime_(chunk, out);
+    }
+    return;
+  }
+  const decoded = decodeTransfer_(body, encoding).trim();
+  if (/text\/html/i.test(type)) {
+    if (!out.html) out.html = decoded;
+  } else if (/text\/plain/i.test(type)) {
+    if (!out.text) out.text = decoded;
+  } else if (!type && !out.text) {
+    out.text = decoded.slice(0, 50000);
+  }
+}
+
+function extractText_(raw) {
+  const out = {};
+  collectMime_(raw, out);
+  if (out.text) return out.text.slice(0, 50000);
+  const { body } = splitHeadersBody_(raw);
+  return decodeTransfer_(body, "").slice(0, 50000);
+}
+
+function extractHtml_(raw) {
+  const out = {};
+  collectMime_(raw, out);
+  return (out.html || "").slice(0, 50000);
 }

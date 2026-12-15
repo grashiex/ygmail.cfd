@@ -155,8 +155,9 @@ function resetSitePassword() {
 }
 
 function auth_(p) {
-  var password = String(p.password || '');
-  var bootstrap = String(p.bootstrap || '');
+  var typed = String(p.password || '');
+  var password = typed.trim();
+  var bootstrap = String(p.bootstrap || '').trim();
   if (!password) return { ok: false, error: 'Missing password' };
 
   var stored = unlockHash_();
@@ -172,15 +173,16 @@ function auth_(p) {
       sessionEpoch: epoch_(),
     };
   }
-  if (sha_(password) !== stored) {
+  if (sha_(password) !== stored && sha_(typed) !== stored) {
     return { ok: false, error: 'Invalid password' };
   }
   return { ok: true, codeVersion: CODE_VERSION, sessionEpoch: epoch_() };
 }
 
 function checkOwner_(p) {
-  var pin = String(p.ownerPin || '');
-  var bootstrap = String(p.ownerBootstrap || '');
+  var typed = String(p.ownerPin || '');
+  var pin = typed.trim();
+  var bootstrap = String(p.ownerBootstrap || '').trim();
   if (!pin) return { ok: false, error: 'Owner PIN required' };
 
   var stored = ownerHash_();
@@ -191,7 +193,12 @@ function checkOwner_(p) {
     setOwner_(pin);
     return { ok: true };
   }
-  if (sha_(pin) !== stored) {
+  // Config / env PIN stays valid if a previous hash was saved from a bad paste.
+  if (bootstrap && pin === bootstrap) {
+    if (sha_(pin) !== stored) setOwner_(pin);
+    return { ok: true };
+  }
+  if (sha_(pin) !== stored && sha_(typed) !== stored) {
     return { ok: false, error: 'Owner PIN incorrect' };
   }
   return { ok: true };
@@ -199,7 +206,7 @@ function checkOwner_(p) {
 
 /** Change unlock password — needs Owner PIN (buyer only). */
 function setPass_(p) {
-  var next = String(p.newPassword || '');
+  var next = String(p.newPassword || '').trim();
   if (next.length < 4) {
     return { ok: false, error: 'Password must be at least 4 characters' };
   }
@@ -282,7 +289,11 @@ function ingest_(p) {
     forwardStatus = 'error:' + String(err);
   }
 
-  sh.appendRow([id, to, from, subject, date, bodyText, bodyHtml, forwardStatus]);
+  // Plain-text cells. A body that starts with "=20" must not become a formula.
+  var rowIndex = sh.getLastRow() + 1;
+  var row = [id, to, from, subject, date, bodyText, bodyHtml, forwardStatus];
+  sh.getRange(rowIndex, 1, 1, row.length).setNumberFormat('@');
+  sh.getRange(rowIndex, 1, 1, row.length).setValues([row]);
   return { id: id, forwarded: forwardStatus };
 }
 

@@ -638,7 +638,7 @@
 
   $("#gate-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const pw = $("#gate-password").value;
+    const pw = $("#gate-password").value.trim();
     const card = $("#gate-card");
     const btn = e.target.querySelector('button[type="submit"]');
     const prevLabel = btn ? btn.textContent : "";
@@ -1035,8 +1035,8 @@
     }
 
     const ownerPin = ($("#set-owner-pin")?.value || "").trim();
-    const newPass = $("#set-password").value;
-    const confirmPass = $("#set-password-confirm").value;
+    const newPass = ($("#set-password").value || "").trim();
+    const confirmPass = ($("#set-password-confirm").value || "").trim();
     if (newPass || confirmPass || ownerPin) {
       if (newPass.length < 4) {
         toast("Unlock password must be at least 4 characters", "error");

@@ -63,6 +63,7 @@ window.Auth = (() => {
   }
 
   async function unlock(password) {
+    password = String(password || "").trim();
     if (APP_CONFIG.demoMode === true) {
       return unlockLocal(password);
     }
@@ -87,6 +88,8 @@ window.Auth = (() => {
   }
 
   async function changePassword(ownerPin, newPassword) {
+    ownerPin = String(ownerPin || "").trim();
+    newPassword = String(newPassword || "").trim();
     if (APP_CONFIG.demoMode === true) {
       throw new Error("Password change is disabled in demo mode");
     }
