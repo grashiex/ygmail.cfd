@@ -24,9 +24,10 @@ window.Api = (() => {
         body: JSON.stringify(body),
         signal: ctrl.signal,
       });
-      if (!res.ok) throw new Error(`API error ${res.status}`);
-      const data = await res.json();
-      if (!data.ok && data.error) throw new Error(data.error);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || (data && data.ok === false && data.error)) {
+        throw new Error(data.error || `API error ${res.status}`);
+      }
       return data;
     } catch (err) {
       if (err && err.name === "AbortError") {
